@@ -60,7 +60,7 @@ main() {
     log_info "FORCE_REBUILD=1: full image rebuild + stack up"
     ssh_run "
       cd $REMOTE_DIR
-      docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build $build_args $SERVICE_NAME
+      docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build --pull $build_args $SERVICE_NAME
       docker compose -p $PROJECT_NAME -f $COMPOSE_FILE up -d
     "
   else
@@ -77,7 +77,7 @@ main() {
       log_warn "No running container found — falling back to full rebuild"
       ssh_run "
         cd $REMOTE_DIR
-        docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build $SERVICE_NAME
+        docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build --pull $SERVICE_NAME
         docker compose -p $PROJECT_NAME -f $COMPOSE_FILE up -d
       "
     else
