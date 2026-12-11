@@ -27,6 +27,22 @@ ssh_run() {
   ssh -i "$SSH_KEY" -o StrictHostKeyChecking=no -o ConnectTimeout=30 "$SSH_HOST" "$@"
 }
 
+# levelUp #83: the runtime the Dockerfile pins (the tag before "@sha256"), e.g. 8.0.34; empty when it is not pinned.
+pinned_aspnet_version() {
+  sed -n 's|^FROM mcr.microsoft.com/dotnet/aspnet:\([0-9][0-9.]*\)@sha256:.*|\1|p' "$ROOT_DIR/ChildDev.Api/Dockerfile" | head -1
+}
+
+# Rebuilds only the API image (pulling the pinned base) and recreates only the API container. --no-deps: the
+# childdev project also runs the shared Traefik and MariaDB, which about 25 sites use; never recreate them here.
+rebuild_api() {
+  local args="$1"
+  ssh_run "
+    cd $REMOTE_DIR
+    docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build --pull $args $SERVICE_NAME
+    docker compose -p $PROJECT_NAME -f $COMPOSE_FILE up -d --no-deps $SERVICE_NAME
+  "
+}
+
 main() {
   if [[ ! -f "$SECRETS_FILE" ]]; then
     log_error "Secrets file not found: $SECRETS_FILE"
@@ -57,12 +73,8 @@ main() {
   [[ "$NO_CACHE" == "1" ]] && build_args="--no-cache"
 
   if [[ "$FORCE_REBUILD" == "1" ]]; then
-    log_info "FORCE_REBUILD=1: full image rebuild + stack up"
-    ssh_run "
-      cd $REMOTE_DIR
-      docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build --pull $build_args $SERVICE_NAME
-      docker compose -p $PROJECT_NAME -f $COMPOSE_FILE up -d
-    "
+    log_info "FORCE_REBUILD=1: API image rebuild + recreate"
+    rebuild_api "$build_args"
   else
     log_info "Hot deploy: publish locally, copy to remote container, restart"
     PUBLISH_DIR="/tmp/childdev-prod-hotdeploy"
@@ -75,11 +87,13 @@ main() {
     CONTAINER=$(ssh_run "docker ps --filter name=childdev-childdev-api --format '{{.Names}}' | head -1")
     if [[ -z "$CONTAINER" ]]; then
       log_warn "No running container found — falling back to full rebuild"
-      ssh_run "
-        cd $REMOTE_DIR
-        docker compose -p $PROJECT_NAME -f $COMPOSE_FILE build --pull $SERVICE_NAME
-        docker compose -p $PROJECT_NAME -f $COMPOSE_FILE up -d
-      "
+      rebuild_api ""
+    elif [[ -n "$(pinned_aspnet_version)" ]] && \
+         [[ "$(ssh_run "docker exec $CONTAINER printenv ASPNET_VERSION" 2>/dev/null || true)" != "$(pinned_aspnet_version)" ]]; then
+      # A hot deploy copies files into the running container and keeps its runtime, so a container still on an
+      # older (vulnerable) runtime would never be patched. Rebuild instead.
+      log_warn "Running container's ASP.NET runtime is not the pinned $(pinned_aspnet_version) — rebuilding instead of hot-deploying"
+      rebuild_api ""
     else
       # Copy published output to remote then docker cp into container
       rsync -az --delete \
@@ -99,6 +113,7 @@ main() {
   log_info "Remote logs:      ssh -i $SSH_KEY $SSH_HOST 'docker logs -f \$(docker ps --filter name=childdev-childdev-api -q)'"
   printf '\n'
   log_info "Hot redeploy (default):  ./scripts/deploy_prod.sh"
+  log_info "Running ASP.NET runtime: $(ssh_run "docker exec \$(docker ps --filter name=childdev-childdev-api -q | head -1) printenv ASPNET_VERSION" 2>/dev/null || echo unknown) (pinned: $(pinned_aspnet_version))"
   log_info "Full image rebuild:      FORCE_REBUILD=1 ./scripts/deploy_prod.sh"
   log_info "Cold rebuild (no cache): FORCE_REBUILD=1 NO_CACHE=1 ./scripts/deploy_prod.sh"
 }
